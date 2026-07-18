@@ -129,17 +129,18 @@ After flashing, configure the deployment through the serial CLI rather than
 compiling device-specific values into the image:
 
 ```text
-set name SE-KAM-Beq-Sensor
+set name <node-name>
 password <strong-admin-password>
 set radio 869.6179809,62.5,8,8
 set tx 10
-geiger channel #kalmar-sensors
-geiger alert channel #kalmar-geiger-alert
+geiger channel #<status-channel>
+geiger alert channel #<alert-channel>
 ```
 
 The radio profile is `869.6179809 MHz`, `62.5 kHz`, `SF8`, and `CR8`. On this
 Heltec V4 target, `set tx 10` maps through the board PA to approximately 22 dBm
-RF output. Reset after `set radio`.
+RF output. Reset after `set radio`. Replace every angle-bracket placeholder
+before sending it to the device; the brackets are not valid CLI characters.
 
 ## Geiger CLI
 
