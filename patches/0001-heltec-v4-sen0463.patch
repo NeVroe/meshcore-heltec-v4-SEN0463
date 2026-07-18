@@ -1,0 +1,1042 @@
+diff --git a/examples/simple_sensor/SensorMesh.cpp b/examples/simple_sensor/SensorMesh.cpp
+index 879fcbf..2ce998e 100644
+--- a/examples/simple_sensor/SensorMesh.cpp
++++ b/examples/simple_sensor/SensorMesh.cpp
+@@ -180,9 +180,11 @@ uint8_t SensorMesh::handleRequest(uint8_t perms, uint32_t sender_timestamp, uint
+     telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+     // query other sensors -- target specific
+     sensors.querySensors(0xFF & perm_mask, telemetry);  // allow all telemetry permissions for admin or guest
++    appendCustomTelemetry(telemetry);
+     // TODO: let requester know permissions they have:  telemetry.addPresence(TELEM_CHANNEL_SELF, perms);
+ 
+     uint8_t tlen = telemetry.getSize();
++    if (tlen > sizeof(reply_data) - 4) return 0;
+     memcpy(&reply_data[4], telemetry.getBuffer(), tlen);
+     return 4 + tlen;  // reply_len
+   }
+@@ -329,36 +331,26 @@ int SensorMesh::getAGCResetInterval() const {
+ 
+ uint8_t SensorMesh::handleLoginReq(const mesh::Identity& sender, const uint8_t* secret, uint32_t sender_timestamp, const uint8_t* data, bool is_flood) {
+   ClientInfo* client;
+-  if (data[0] == 0) {   // blank password, just check if sender is in ACL
+-    client = acl.getClient(sender.pub_key, PUB_KEY_SIZE);
+-    if (client == NULL) {
++  if (strcmp((char *) data, _prefs.password) != 0) {  // check for valid admin password
+     #if MESH_DEBUG
+-      MESH_DEBUG_PRINTLN("Login, sender not in ACL");
++    MESH_DEBUG_PRINTLN("Invalid password: %s", &data[4]);
+     #endif
+-      return 0;
+-    }
+-  } else {
+-    if (strcmp((char *) data, _prefs.password) != 0) {  // check for valid admin password
+-    #if MESH_DEBUG
+-      MESH_DEBUG_PRINTLN("Invalid password: %s", &data[4]);
+-    #endif
+-      return 0;
+-    }
++    return 0;
++  }
+ 
+-    client = acl.putClient(sender, PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO);  // add to contacts (if not already known)
+-    if (sender_timestamp <= client->last_timestamp) {
+-      MESH_DEBUG_PRINTLN("Possible login replay attack!");
+-      return 0;  // FATAL: client table is full -OR- replay attack
+-    }
++  client = acl.putClient(sender, PERM_RECV_ALERTS_HI | PERM_RECV_ALERTS_LO);  // add to contacts (if not already known)
++  if (sender_timestamp <= client->last_timestamp) {
++    MESH_DEBUG_PRINTLN("Possible login replay attack!");
++    return 0;  // FATAL: client table is full -OR- replay attack
++  }
+ 
+-    MESH_DEBUG_PRINTLN("Login success!");
+-    client->last_timestamp = sender_timestamp;
+-    client->last_activity = getRTCClock()->getCurrentTime();
+-    client->permissions |= PERM_ACL_ADMIN;
+-    memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
++  MESH_DEBUG_PRINTLN("Login success!");
++  client->last_timestamp = sender_timestamp;
++  client->last_activity = getRTCClock()->getCurrentTime();
++  client->permissions |= PERM_ACL_ADMIN;
++  memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
+ 
+-    dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+-  }
++  dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+ 
+   if (is_flood) {
+     client->out_path_len = OUT_PATH_UNKNOWN;  // need to rediscover out_path
+@@ -803,6 +795,18 @@ void SensorMesh::saveIdentity(const mesh::LocalIdentity& new_id) {
+   store.save("_main", new_id);
+ }
+ 
++bool SensorMesh::saveRegions() {
++  return region_map.save(_fs);
++}
++
++void SensorMesh::onDefaultRegionChanged(const RegionEntry* r) {
++  if (r) {
++    region_map.getTransportKeysFor(*r, &default_scope, 1);
++  } else {
++    memset(default_scope.key, 0, sizeof(default_scope.key));
++  }
++}
++
+ void SensorMesh::applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) {
+   set_radio_at = futureMillis(2000);   // give CLI reply some time to be sent back, before applying temp radio params
+   pending_freq = freq;
+@@ -924,6 +928,7 @@ void SensorMesh::loop() {
+     telemetry.addVoltage(TELEM_CHANNEL_SELF, (float)board.getBattMilliVolts() / 1000.0f);
+     // query other sensors -- target specific
+     sensors.querySensors(0xFF, telemetry);  // allow all telemetry permissions
++    appendCustomTelemetry(telemetry);
+ 
+     onSensorDataRead();
+ 
+diff --git a/examples/simple_sensor/SensorMesh.h b/examples/simple_sensor/SensorMesh.h
+index c9f135f..21a317e 100644
+--- a/examples/simple_sensor/SensorMesh.h
++++ b/examples/simple_sensor/SensorMesh.h
+@@ -78,6 +78,8 @@ public:
+   void saveIdentity(const mesh::LocalIdentity& new_id) override;
+   void clearStats() override { }
+   void applyTempRadioParams(float freq, float bw, uint8_t sf, uint8_t cr, int timeout_mins) override;
++  bool saveRegions() override;
++  void onDefaultRegionChanged(const RegionEntry* r) override;
+ 
+   float getTelemValue(uint8_t channel, uint8_t type);
+ 
+@@ -111,6 +113,7 @@ protected:
+ 
+   virtual void onSensorDataRead() = 0;   // for app to implement
+   virtual int querySeriesData(uint32_t start_secs_ago, uint32_t end_secs_ago, MinMaxAvg dest[], int max_num) = 0;  // for app to implement
++  virtual void appendCustomTelemetry(CayenneLPP& lpp) { }
+   virtual bool handleCustomCommand(uint32_t sender_timestamp, char* command, char* reply) { return false; }
+ 
+   // Mesh overrides
+diff --git a/examples/simple_sensor/main.cpp b/examples/simple_sensor/main.cpp
+index cace67a..8587209 100644
+--- a/examples/simple_sensor/main.cpp
++++ b/examples/simple_sensor/main.cpp
+@@ -5,6 +5,73 @@
+   static UITask ui_task(display);
+ #endif
+ 
++#if defined(HELTEC_LORA_V4)
++// GPIO6 is unused by the Heltec V4 target; GPIO3/4 are reserved for external I2C.
++static constexpr uint8_t GEIGER_PIN = 6;
++static constexpr float CPM_PER_USVH = 153.8f;
++static constexpr float DEFAULT_BASELINE_CPM = 25.0f;
++static constexpr float YELLOW_RATIO = 2.0f;
++static constexpr float ORANGE_RATIO = 5.0f;
++static constexpr float ORANGE_USVH = 1.0f;
++static constexpr float RED_USVH = 10.0f;
++static constexpr float MAX_ANALOG_VALUE = 327.67f;
++static constexpr float MAX_CONFIGURED_CPM = 100000.0f;
++static constexpr uint8_t SECOND_BIN_COUNT = 60;
++static constexpr uint8_t MINUTE_BIN_COUNT = 60;
++static constexpr uint8_t MAX_CATCHUP_SECONDS = 60;
++static constexpr uint8_t AUTO_BASELINE_HOURS = 24;
++static constexpr uint8_t AUTO_BASELINE_TRIM_HOURS = 2;
++static constexpr uint16_t AUTO_BASELINE_HOUR_SECONDS = 60 * 60;
++static constexpr float AUTO_BASELINE_MIN_CPM = 5.0f;
++static constexpr float AUTO_BASELINE_MAX_CPM = 50.0f;
++static constexpr float AUTO_BASELINE_MAX_CHANGE = 0.20f;
++static constexpr uint32_t GEIGER_STATUS_INTERVAL_MS = 60UL * 60UL * 1000UL;
++static constexpr size_t GEIGER_CHANNEL_NAME_SIZE = 32;
++static constexpr size_t GEIGER_STATUS_MAX_TEXT_LEN = 10 * CIPHER_BLOCK_SIZE;
++static const char GEIGER_CHANNEL_FILE[] = "/geiger_channel";
++static const char GEIGER_ALERT_CHANNEL_FILE[] = "/geiger_alert_channel";
++static const char GEIGER_BASELINE_FILE[] = "/geiger_baseline";
++static constexpr uint32_t GEIGER_BASELINE_MAGIC = 0x47424C31;  // GBL1
++
++enum GeigerBaselineSource : uint8_t {
++  BASELINE_SOURCE_DEFAULT,
++  BASELINE_SOURCE_MANUAL,
++  BASELINE_SOURCE_AUTO,
++};
++
++struct GeigerBaselinePrefs {
++  uint32_t magic;
++  float cpm;
++  uint8_t auto_enabled;
++  uint8_t source;
++  uint8_t reserved[2];
++};
++
++static volatile uint32_t geiger_isr_pulses = 0;
++
++void IRAM_ATTR onGeigerPulse() {
++  geiger_isr_pulses++;
++}
++
++static uint32_t takeGeigerPulses() {
++  noInterrupts();
++  const uint32_t pulses = geiger_isr_pulses;
++  geiger_isr_pulses = 0;
++  interrupts();
++  return pulses;
++}
++
++static float clampAnalog(float value) {
++  if (value < 0.0f) return 0.0f;
++  if (value > MAX_ANALOG_VALUE) return MAX_ANALOG_VALUE;
++  return value;
++}
++
++static bool isValidConfiguredCpm(float value) {
++  return isfinite(value) && value > 0.0f && value <= MAX_CONFIGURED_CPM;
++}
++#endif
++
+ class MyMesh : public SensorMesh {
+ public:
+   MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables)
+@@ -13,6 +80,86 @@ public:
+   {
+   }
+ 
++  void serviceGeiger() {
++#if defined(HELTEC_LORA_V4)
++    const uint32_t now_ms = millis();
++#ifdef GEIGER_TEST_MODE
++    addSimulatedPulses(now_ms);
++#endif
++    pending_geiger_pulses += takeGeigerPulses();
++
++    if (!geiger_timing_started) {
++      geiger_last_bin_ms = now_ms;
++      geiger_timing_started = true;
++      return;
++    }
++
++    const uint32_t elapsed_ms = now_ms - geiger_last_bin_ms;
++    if (elapsed_ms < 1000) return;
++
++    uint32_t elapsed_seconds = elapsed_ms / 1000;
++    if (elapsed_seconds > MAX_CATCHUP_SECONDS) {
++      // A long paused loop has no useful per-second timing; warm the windows again.
++      resetGeigerWindows();
++      pending_geiger_pulses = 0;
++      geiger_last_bin_ms = now_ms;
++      geiger_window_reset = true;
++      return;
++    }
++
++    geiger_last_bin_ms += elapsed_seconds * 1000;
++    for (uint32_t second = 0; second < elapsed_seconds; second++) {
++      // Pulses collected during a short stalled loop are retained and spread across its bins.
++      const uint32_t pulses = pending_geiger_pulses / (elapsed_seconds - second);
++      pending_geiger_pulses -= pulses;
++      addSecondBin(pulses);
++    }
++    updateGeigerValues();
++    sendPeriodicGeigerStatus(now_ms);
++#endif
++  }
++
++#if defined(HELTEC_LORA_V4)
++  void loadGeigerSettings() {
++    loadGeigerChannel(GEIGER_CHANNEL_FILE, geiger_channel_name, geiger_channel);
++    loadGeigerChannel(GEIGER_ALERT_CHANNEL_FILE, geiger_alert_channel_name, geiger_alert_channel);
++    loadGeigerBaseline();
++  }
++
++  void loadGeigerChannel(const char* file_name, char* channel_name, mesh::GroupChannel& channel) {
++    File file = SPIFFS.open(file_name);
++    if (!file) return;
++
++    char saved_name[GEIGER_CHANNEL_NAME_SIZE];
++    const size_t len = file.read((uint8_t*)saved_name, sizeof(saved_name) - 1);
++    file.close();
++    saved_name[len] = 0;
++    if (!setGeigerChannel(file_name, channel_name, channel, saved_name, false)) {
++      Serial.println("GEIGER channel ignored: invalid saved value");
++    }
++  }
++
++  void loadGeigerBaseline() {
++    File file = SPIFFS.open(GEIGER_BASELINE_FILE);
++    if (!file) return;
++
++    GeigerBaselinePrefs prefs = { };
++    const size_t len = file.read((uint8_t*)&prefs, sizeof(prefs));
++    file.close();
++    if (len != sizeof(prefs) || prefs.magic != GEIGER_BASELINE_MAGIC ||
++        !isValidConfiguredCpm(prefs.cpm) || prefs.auto_enabled > 1 ||
++        prefs.source > BASELINE_SOURCE_AUTO) {
++      Serial.println("GEIGER baseline ignored: invalid saved value");
++      return;
++    }
++
++    baseline_cpm = prefs.cpm;
++    baseline_auto_enabled = prefs.auto_enabled;
++    baseline_source = prefs.source;
++    baseline_has_calibration = baseline_source != BASELINE_SOURCE_DEFAULT;
++  }
++#endif
++
+ protected:
+   /* ========================== custom logic here ========================== */
+   Trigger low_batt, critical_batt;
+@@ -24,6 +171,11 @@ protected:
+     battery_data.recordData(getRTCClock(), batt_voltage);   // record battery
+     alertIf(batt_voltage < 3.4f, critical_batt, HIGH_PRI_ALERT, "Battery is critical!");
+     alertIf(batt_voltage < 3.6f, low_batt, LOW_PRI_ALERT, "Battery is low");
++
++#if defined(HELTEC_LORA_V4)
++    updateGeigerAlarm();
++    logGeigerStatus();
++#endif
+   }
+ 
+   int querySeriesData(uint32_t start_secs_ago, uint32_t end_secs_ago, MinMaxAvg dest[], int max_num) override {
+@@ -31,13 +183,658 @@ protected:
+     return 1;
+   }
+ 
++  void appendCustomTelemetry(CayenneLPP& lpp) override {
++#if defined(HELTEC_LORA_V4)
++    static constexpr uint8_t GEIGER_TELEMETRY_BYTES = 36;
++    if (lpp.getSize() > MAX_PACKET_PAYLOAD - 4 - GEIGER_TELEMETRY_BYTES) {
++      Serial.println("GEIGER telemetry omitted: insufficient Cayenne LPP space");
++      return;
++    }
++    lpp.addGenericSensor(2, cpm_1m);
++    lpp.addGenericSensor(3, cpm_10m);
++    // This conversion is an estimate from DFRobot's nominal CPM factor, not calibration.
++    lpp.addAnalogInput(4, clampAnalog(usvh_10m));
++    lpp.addGenericSensor(5, cpm_60m);
++    lpp.addAnalogInput(6, clampAnalog(cps_10s));
++    lpp.addAnalogInput(7, clampAnalog(baseline_ratio));
++    lpp.addGenericSensor(8, alarm_level);
++    if (lpp.getError() != LPP_ERROR_OK) {
++      Serial.println("GEIGER telemetry error: Cayenne LPP append failed");
++    }
++#else
++    (void)lpp;
++#endif
++  }
++
+   bool handleCustomCommand(uint32_t sender_timestamp, char* command, char* reply) override {
+-    if (strcmp(command, "magic") == 0) {    // example 'custom' command handling
++    if (strcmp(command, "magic") == 0) {    // example custom command handling
+       strcpy(reply, "**Magic now done**");
+-      return true;   // handled
++      return true;
++    }
++
++#if defined(HELTEC_LORA_V4)
++    (void)sender_timestamp;
++    if (strcmp(command, "baseline") == 0) {
++      formatBaselineStatus(reply);
++      return true;
++    }
++
++    if (strcmp(command, "baseline auto") == 0) {
++      baseline_auto_enabled = true;
++      resetAutoBaselineCollection();
++      if (saveGeigerBaseline()) {
++        strcpy(reply, "Baseline auto enabled; collecting a new 24-hour calibration");
++      } else {
++        strcpy(reply, "Err - unable to save baseline settings");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "baseline auto off") == 0) {
++      baseline_auto_enabled = false;
++      resetAutoBaselineCollection();
++      if (saveGeigerBaseline()) {
++        strcpy(reply, "Baseline auto disabled; current baseline retained");
++      } else {
++        strcpy(reply, "Err - unable to save baseline settings");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "baseline reset") == 0) {
++      baseline_cpm = DEFAULT_BASELINE_CPM;
++      baseline_auto_enabled = true;
++      baseline_has_calibration = false;
++      baseline_source = BASELINE_SOURCE_DEFAULT;
++      resetAutoBaselineCollection();
++      updateGeigerValues();
++      SPIFFS.remove(GEIGER_BASELINE_FILE);
++      strcpy(reply, "Baseline reset to 25.0 CPM; auto calibration enabled");
++      return true;
++    }
++
++    if (strcmp(command, "geiger alert channel") == 0) {
++      if (geiger_alert_channel_name[0]) {
++        snprintf(reply, 160, "Geiger alert channel: %s", geiger_alert_channel_name);
++      } else {
++        strcpy(reply, "Geiger alert channel: off");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "geiger alert channel send") == 0) {
++      if (!geiger_alert_channel_name[0]) {
++        strcpy(reply, "Err - geiger alert channel is disabled");
++      } else if (sendGeigerAlert(true)) {
++        strcpy(reply, "Geiger alert channel manual test sent");
++      } else {
++        strcpy(reply, "Err - unable to send geiger alert");
++      }
++      return true;
++    }
++
++    if (memcmp(command, "geiger alert channel ", 21) == 0) {
++      const char* channel = &command[21];
++      if (strcmp(channel, "off") == 0) {
++        if (setGeigerChannel(GEIGER_ALERT_CHANNEL_FILE, geiger_alert_channel_name, geiger_alert_channel, "", true)) {
++          strcpy(reply, "Geiger alert channel disabled");
++        } else {
++          strcpy(reply, "Err - unable to save alert channel setting");
++        }
++      } else if (setGeigerChannel(GEIGER_ALERT_CHANNEL_FILE, geiger_alert_channel_name, geiger_alert_channel, channel, true)) {
++        snprintf(reply, 160, "Geiger alert channel saved: %s", geiger_alert_channel_name);
++      } else {
++        strcpy(reply, "Err - invalid channel or unable to save setting");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "geiger channel") == 0) {
++      if (geiger_channel_name[0]) {
++        snprintf(reply, 160, "Geiger channel: %s", geiger_channel_name);
++      } else {
++        strcpy(reply, "Geiger channel: off");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "geiger channel send") == 0) {
++      if (!geiger_channel_name[0]) {
++        strcpy(reply, "Err - geiger channel is disabled");
++      } else if (sendGeigerChannelStatus(true)) {
++        strcpy(reply, "Geiger channel manual test sent");
++      } else {
++        strcpy(reply, "Err - unable to send geiger channel status");
++      }
++      return true;
++    }
++
++    if (memcmp(command, "geiger channel ", 15) == 0) {
++      const char* channel = &command[15];
++      if (strcmp(channel, "off") == 0) {
++        if (setGeigerChannel(GEIGER_CHANNEL_FILE, geiger_channel_name, geiger_channel, "", true)) {
++          strcpy(reply, "Geiger channel disabled");
++        } else {
++          strcpy(reply, "Err - unable to save channel setting");
++        }
++      } else if (setGeigerChannel(GEIGER_CHANNEL_FILE, geiger_channel_name, geiger_channel, channel, true)) {
++        snprintf(reply, 160, "Geiger channel saved: %s", geiger_channel_name);
++      } else {
++        strcpy(reply, "Err - invalid channel or unable to save setting");
++      }
++      return true;
++    }
++
++    if (strcmp(command, "geiger") == 0) {
++      formatGeigerStatus(reply);
++      return true;
++    }
++
++    if (memcmp(command, "baseline ", 9) == 0) {
++      char* end;
++      const float requested_baseline = strtof(&command[9], &end);
++      while (*end == ' ') end++;
++      if (end == &command[9] || *end != 0 || !isValidConfiguredCpm(requested_baseline)) {
++        strcpy(reply, "Err - baseline must be 0..100000 CPM");
++      } else {
++        baseline_cpm = requested_baseline;
++        baseline_auto_enabled = false;
++        baseline_has_calibration = true;
++        baseline_source = BASELINE_SOURCE_MANUAL;
++        resetAutoBaselineCollection();
++        updateGeigerValues();
++        if (saveGeigerBaseline()) {
++          snprintf(reply, 160, "Baseline %.1f CPM saved; auto disabled", baseline_cpm);
++        } else {
++          strcpy(reply, "Err - unable to save baseline settings");
++        }
++      }
++      return true;
++    }
++
++#ifdef GEIGER_TEST_MODE
++    if (strcmp(command, "geiger simulate off") == 0) {
++      simulated_cpm = 0.0f;
++      simulated_pulse_remainder = 0.0f;
++      resetGeigerForSimulationChange();
++      strcpy(reply, "TEST MODE: simulated pulses disabled");
++      return true;
++    }
++
++    if (memcmp(command, "geiger simulate ", 16) == 0) {
++      char* end;
++      const float requested_cpm = strtof(&command[16], &end);
++      while (*end == ' ') end++;
++      if (end == &command[16] || *end != 0 || !isValidConfiguredCpm(requested_cpm)) {
++        strcpy(reply, "Err - simulation must be 0..100000 CPM");
++      } else {
++        simulated_cpm = requested_cpm;
++        simulated_pulse_remainder = 0.0f;
++        simulated_last_ms = millis();
++        resetGeigerForSimulationChange();
++        snprintf(reply, 160, "TEST MODE: simulating %.1f CPM; alerts are labeled TEST", simulated_cpm);
++      }
++      return true;
++    }
++#endif
++#else
++    (void)sender_timestamp;
++    (void)reply;
++#endif
++    return false;
++  }
++
++#if defined(HELTEC_LORA_V4)
++  uint32_t second_bins[SECOND_BIN_COUNT] = { 0 };
++  uint32_t minute_bins[MINUTE_BIN_COUNT] = { 0 };
++  uint32_t pending_geiger_pulses = 0;
++  uint32_t partial_minute_pulses = 0;
++  uint32_t geiger_last_bin_ms = 0;
++  uint8_t next_second_bin = 0;
++  uint8_t next_minute_bin = 0;
++  uint8_t available_second_bins = 0;
++  uint8_t available_minute_bins = 0;
++  uint8_t seconds_in_partial_minute = 0;
++  uint8_t yellow_condition_reads = 0;
++  uint8_t orange_condition_reads = 0;
++  uint8_t red_condition_reads = 0;
++  uint8_t quiet_condition_reads = 0;
++  bool geiger_timing_started = false;
++  bool geiger_window_reset = false;
++
++  float cps_10s = 0.0f;
++  float cpm_1m = 0.0f;
++  float cpm_10m = 0.0f;
++  float cpm_60m = 0.0f;
++  float usvh_1m = 0.0f;
++  float usvh_10m = 0.0f;
++  float baseline_cpm = DEFAULT_BASELINE_CPM;
++  float baseline_ratio = 0.0f;
++  uint32_t auto_baseline_hour_pulses = 0;
++  uint16_t auto_baseline_hour_seconds = 0;
++  float auto_baseline_hourly_cpm[AUTO_BASELINE_HOURS] = { 0.0f };
++  uint8_t auto_baseline_hour_count = 0;
++  bool baseline_auto_enabled = true;
++  bool baseline_has_calibration = false;
++  uint8_t baseline_source = BASELINE_SOURCE_DEFAULT;
++  uint8_t alarm_level = 0;
++  Trigger geiger_alert;
++  char geiger_channel_name[GEIGER_CHANNEL_NAME_SIZE] = { 0 };
++  mesh::GroupChannel geiger_channel = { };
++  char geiger_alert_channel_name[GEIGER_CHANNEL_NAME_SIZE] = { 0 };
++  mesh::GroupChannel geiger_alert_channel = { };
++  uint32_t geiger_last_status_ms = 0;
++
++#ifdef GEIGER_TEST_MODE
++  float simulated_cpm = 0.0f;
++  float simulated_pulse_remainder = 0.0f;
++  uint32_t simulated_last_ms = 0;
++#endif
++
++  uint64_t sumLatestBins(const uint32_t bins[], uint8_t capacity, uint8_t next_bin, uint8_t count) const {
++    uint64_t total = 0;
++    uint8_t index = next_bin;
++    for (uint8_t i = 0; i < count; i++) {
++      index = index == 0 ? capacity - 1 : index - 1;
++      total += bins[index];
++    }
++    return total;
++  }
++
++  void addSecondBin(uint32_t pulses) {
++    second_bins[next_second_bin] = pulses;
++    next_second_bin = (next_second_bin + 1) % SECOND_BIN_COUNT;
++    if (available_second_bins < SECOND_BIN_COUNT) available_second_bins++;
++
++    partial_minute_pulses += pulses;
++    seconds_in_partial_minute++;
++    if (seconds_in_partial_minute == SECOND_BIN_COUNT) {
++      minute_bins[next_minute_bin] = partial_minute_pulses;
++      next_minute_bin = (next_minute_bin + 1) % MINUTE_BIN_COUNT;
++      if (available_minute_bins < MINUTE_BIN_COUNT) available_minute_bins++;
++      partial_minute_pulses = 0;
++      seconds_in_partial_minute = 0;
++    }
++
++    addAutoBaselineSecond(pulses);
++  }
++
++  void resetGeigerWindows() {
++    for (uint8_t i = 0; i < SECOND_BIN_COUNT; i++) second_bins[i] = 0;
++    for (uint8_t i = 0; i < MINUTE_BIN_COUNT; i++) minute_bins[i] = 0;
++    next_second_bin = 0;
++    next_minute_bin = 0;
++    available_second_bins = 0;
++    available_minute_bins = 0;
++    seconds_in_partial_minute = 0;
++    partial_minute_pulses = 0;
++    yellow_condition_reads = 0;
++    orange_condition_reads = 0;
++    red_condition_reads = 0;
++    quiet_condition_reads = 0;
++    resetAutoBaselineCollection();
++    updateGeigerValues();
++  }
++
++  void updateGeigerValues() {
++    const uint8_t ten_second_bins = available_second_bins < 10 ? available_second_bins : 10;
++    const uint8_t one_minute_seconds = available_second_bins < SECOND_BIN_COUNT ? available_second_bins : SECOND_BIN_COUNT;
++    const uint8_t ten_minute_bins = available_minute_bins < 10 ? available_minute_bins : 10;
++
++    cps_10s = ten_second_bins == 0 ? 0.0f : (float)sumLatestBins(second_bins, SECOND_BIN_COUNT, next_second_bin, ten_second_bins) / ten_second_bins;
++    cpm_1m = one_minute_seconds == 0 ? 0.0f : (float)sumLatestBins(second_bins, SECOND_BIN_COUNT, next_second_bin, one_minute_seconds) * 60.0f / one_minute_seconds;
++    cpm_10m = ten_minute_bins == 0 ? 0.0f : (float)sumLatestBins(minute_bins, MINUTE_BIN_COUNT, next_minute_bin, ten_minute_bins) / ten_minute_bins;
++    cpm_60m = available_minute_bins == 0 ? 0.0f : (float)sumLatestBins(minute_bins, MINUTE_BIN_COUNT, next_minute_bin, available_minute_bins) / available_minute_bins;
++    // uSv/h is an estimate using DFRobot's nominal 153.8 CPM per uSv/h factor.
++    usvh_1m = cpm_1m / CPM_PER_USVH;
++    usvh_10m = cpm_10m / CPM_PER_USVH;
++    baseline_ratio = baseline_cpm > 0.0f ? cpm_10m / baseline_cpm : 0.0f;
++  }
++
++  void updateGeigerAlarm() {
++    const bool yellow_condition = available_minute_bins >= 10 && baseline_ratio >= YELLOW_RATIO;
++    const bool orange_condition = available_minute_bins >= 10 && (baseline_ratio >= ORANGE_RATIO || usvh_10m >= ORANGE_USVH);
++    const bool red_condition = available_minute_bins >= 2 && usvh_1m >= RED_USVH;
++
++    if (yellow_condition) {
++      if (yellow_condition_reads < 255) yellow_condition_reads++;
++    } else {
++      yellow_condition_reads = 0;
++    }
++    if (orange_condition) {
++      if (orange_condition_reads < 255) orange_condition_reads++;
++    } else {
++      orange_condition_reads = 0;
++    }
++    if (red_condition) {
++      if (red_condition_reads < 255) red_condition_reads++;
++    } else {
++      red_condition_reads = 0;
++    }
++
++    uint8_t detected_level = 0;
++    if (red_condition_reads >= 2) {
++      detected_level = 3;
++    } else if (orange_condition_reads >= 3) {
++      detected_level = 2;
++    } else if (yellow_condition_reads >= 2) {
++      detected_level = 1;
++    }
++
++    if (detected_level > alarm_level) {
++      quiet_condition_reads = 0;
++      setGeigerAlarmLevel(detected_level);
++    } else if (detected_level < alarm_level) {
++      const uint8_t required_minute_bins = alarm_level == 3 ? 2 : 10;
++      if (available_minute_bins >= required_minute_bins) {
++        if (quiet_condition_reads < 255) quiet_condition_reads++;
++        if (quiet_condition_reads >= 5) {
++          setGeigerAlarmLevel(detected_level);
++          quiet_condition_reads = 0;
++        }
++      }
++    } else {
++      quiet_condition_reads = 0;
++    }
++  }
++
++  void setGeigerAlarmLevel(uint8_t level) {
++    if (level == alarm_level) return;
++
++    alertIf(false, geiger_alert, LOW_PRI_ALERT, "");
++    alarm_level = level;
++    if (alarm_level != 0) resetAutoBaselineCollection();
++    sendGeigerAlert();
++    if (alarm_level == 0) return;
++
++    char message[160];
++#ifdef GEIGER_TEST_MODE
++    const char* test_prefix = simulated_cpm > 0.0f ? "TEST " : "";
++#else
++    const char* test_prefix = "";
++#endif
++    const char* level_name = alarm_level == 3 ? "RED" : (alarm_level == 2 ? "ORANGE" : "YELLOW");
++    char background_level[64];
++    formatBackgroundLevel(background_level, sizeof(background_level));
++    snprintf(message, sizeof(message), "%sGEIGER %s\nuSv/h: %.2f\nCPM 1m: %.0f\n%s\nCheck VMA, Krisinformation.se and SR P4.",
++             test_prefix, level_name, usvh_1m, cpm_1m, background_level);
++    alertIf(true, geiger_alert, alarm_level == 3 ? HIGH_PRI_ALERT : LOW_PRI_ALERT, message);
++  }
++
++  void formatGeigerStatus(char* reply) const {
++#ifdef GEIGER_TEST_MODE
++    const char* test_suffix = simulated_cpm > 0.0f ? ", TEST MODE" : "";
++#else
++    const char* test_suffix = "";
++#endif
++    char background_level[64];
++    formatBackgroundLevel(background_level, sizeof(background_level));
++    snprintf(reply, 160, "uSv/h %.3f, status %s, CPM1 %.1f, CPM10 %.1f, CPM60 %.1f, CPS10 %.2f, %s%s",
++             usvh_10m, getGeigerAlarmStatus(), cpm_1m, cpm_10m, cpm_60m, cps_10s, background_level, test_suffix);
++  }
++
++  void formatBaselineStatus(char* reply) const {
++    snprintf(reply, 160, "Baseline %.1f CPM (%s; auto %s); calibration %u/24 h, %u min current",
++             baseline_cpm, getBaselineSourceName(), baseline_auto_enabled ? "on" : "off",
++             auto_baseline_hour_count, auto_baseline_hour_seconds / 60);
++  }
++
++  static bool isValidGeigerChannelName(const char* channel) {
++    if (channel[0] != '#') return false;
++
++    const size_t len = strlen(channel);
++    if (len < 2 || len >= GEIGER_CHANNEL_NAME_SIZE) return false;
++    for (size_t i = 1; i < len; i++) {
++      const char c = channel[i];
++      if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++            (c >= '0' && c <= '9') || c == '-' || c == '_')) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  bool setGeigerChannel(const char* file_name, char* channel_name, mesh::GroupChannel& channel, const char* value, bool save) {
++    if (value[0] != 0 && !isValidGeigerChannelName(value)) return false;
++
++    if (save) {
++      File file = SPIFFS.open(file_name, FILE_WRITE);
++      if (!file) return false;
++      file.print(value);
++      file.close();
++    }
++
++    if (value[0] == 0) {
++      memset(channel_name, 0, GEIGER_CHANNEL_NAME_SIZE);
++      memset(&channel, 0, sizeof(channel));
++    } else {
++      StrHelper::strncpy(channel_name, value, GEIGER_CHANNEL_NAME_SIZE);
++      memset(&channel, 0, sizeof(channel));
++      // Hashtag channels use the first 16 bytes of sha256("#channel") as their key.
++      mesh::Utils::sha256(channel.secret, 16, (const uint8_t*)channel_name, strlen(channel_name));
++      mesh::Utils::sha256(channel.hash, sizeof(channel.hash), channel.secret, 16);
++    }
++
++    if (&channel == &geiger_channel) geiger_last_status_ms = millis();
++    return true;
++  }
++
++  void sendPeriodicGeigerStatus(uint32_t now_ms) {
++    if (!geiger_channel_name[0] || now_ms - geiger_last_status_ms < GEIGER_STATUS_INTERVAL_MS) return;
++    geiger_last_status_ms = now_ms;
++    sendGeigerChannelStatus();
++  }
++
++  bool sendGeigerChannelStatus(bool = false) {
++    if (!geiger_channel_name[0]) return false;
++
++    char background_level[64];
++    formatBackgroundLevel(background_level, sizeof(background_level));
++#ifdef GEIGER_TEST_MODE
++    const char* test_suffix = simulated_cpm > 0.0f ? "\nTEST MODE" : "";
++#else
++    const char* test_suffix = "";
++#endif
++    char summary[GEIGER_STATUS_MAX_TEXT_LEN + 1];
++    const int summary_len = snprintf(summary, sizeof(summary), "Status: %s\n\nuSv/h: %.3f\n%s%s",
++                                     getGeigerAlarmStatus(), usvh_10m, background_level, test_suffix);
++    char counts[GEIGER_STATUS_MAX_TEXT_LEN + 1];
++    const int counts_len = snprintf(counts, sizeof(counts), "CPM 1m: %.1f\nCPM 10m: %.1f\nCPM 60m: %.1f\nCPS 10s: %.2f",
++                                     cpm_1m, cpm_10m, cpm_60m, cps_10s);
++    if (summary_len <= 0 || summary_len >= sizeof(summary) || counts_len <= 0 || counts_len >= sizeof(counts)) return false;
++
++    const bool summary_sent = sendGeigerGroupText(geiger_channel, summary);
++    const bool counts_sent = sendGeigerGroupText(geiger_channel, counts);
++    if (summary_sent && counts_sent) {
++      Serial.printf("GEIGER status sent to %s\n", geiger_channel_name);
++    }
++    return summary_sent && counts_sent;
++  }
++
++  bool sendGeigerAlert(bool manual_test = false) {
++    if (!geiger_alert_channel_name[0]) return false;
++
++    const char* alert_status = manual_test ? "TEST" : (alarm_level == 0 ? "CLEARED" : getGeigerAlarmStatus());
++    const char* explanation = manual_test ? "Manual alert-channel test. No alarm state was changed." : getGeigerAlertExplanation();
++#ifdef GEIGER_TEST_MODE
++    const char* test_suffix = simulated_cpm > 0.0f ? "\nTEST MODE" : "";
++#else
++    const char* test_suffix = "";
++#endif
++    char summary[GEIGER_STATUS_MAX_TEXT_LEN + 1];
++    char background_level[64];
++    formatBackgroundLevel(background_level, sizeof(background_level));
++    const int summary_len = snprintf(summary, sizeof(summary), "ALERT: %s\n\nuSv/h: %.3f\nCPM 1m: %.1f\n%s%s",
++                                     alert_status, usvh_10m, cpm_1m, background_level, test_suffix);
++    if (summary_len <= 0 || summary_len >= sizeof(summary)) return false;
++
++    const bool summary_sent = sendGeigerGroupText(geiger_alert_channel, summary);
++    const bool explanation_sent = sendGeigerGroupText(geiger_alert_channel, explanation);
++    if (summary_sent && explanation_sent) {
++      Serial.printf("GEIGER alert sent to %s\n", geiger_alert_channel_name);
+     }
+-    return false;  // not handled
++    return summary_sent && explanation_sent;
+   }
++
++  bool sendGeigerGroupText(const mesh::GroupChannel& channel, const char* text) {
++    char message[GEIGER_STATUS_MAX_TEXT_LEN + 1];
++    const int message_len = snprintf(message, sizeof(message), "%s: %s", getNodePrefs()->node_name, text);
++    if (message_len <= 0 || message_len >= sizeof(message)) return false;
++
++    uint8_t data[5 + GEIGER_STATUS_MAX_TEXT_LEN + 1];
++    const uint32_t timestamp = getRTCClock()->getCurrentTimeUnique();
++    memcpy(data, &timestamp, sizeof(timestamp));
++    data[4] = TXT_TYPE_PLAIN;
++    memcpy(&data[5], message, message_len);
++
++    mesh::Packet* packet = createGroupDatagram(PAYLOAD_TYPE_GRP_TXT, channel, data, 5 + message_len);
++    if (!packet) return false;
++    sendFlood(packet);
++    return true;
++  }
++
++  const char* getGeigerAlarmStatus() const {
++    return alarm_level == 3 ? "RED" : (alarm_level == 2 ? "ORANGE" : (alarm_level == 1 ? "YELLOW" : "NORMAL"));
++  }
++
++  void formatBackgroundLevel(char* text, size_t text_size) const {
++    const float baseline_usvh = baseline_cpm / CPM_PER_USVH;
++    if (baseline_source == BASELINE_SOURCE_AUTO) {
++      snprintf(text, text_size, "Estimated background: %.1f CPM (%.3f uSv/h)", baseline_cpm, baseline_usvh);
++    } else {
++      snprintf(text, text_size, "Configured background: %.1f CPM (%.3f uSv/h)", baseline_cpm, baseline_usvh);
++    }
++  }
++
++  const char* getBaselineSourceName() const {
++    if (baseline_source == BASELINE_SOURCE_MANUAL) return "manual";
++    if (baseline_source == BASELINE_SOURCE_AUTO) return "auto";
++    return "default";
++  }
++
++  bool saveGeigerBaseline() const {
++    GeigerBaselinePrefs prefs = {
++      GEIGER_BASELINE_MAGIC,
++      baseline_cpm,
++      (uint8_t)(baseline_auto_enabled ? 1 : 0),
++      baseline_source,
++      { 0, 0 },
++    };
++    File file = SPIFFS.open(GEIGER_BASELINE_FILE, FILE_WRITE);
++    if (!file) return false;
++    const size_t len = file.write((const uint8_t*)&prefs, sizeof(prefs));
++    file.close();
++    return len == sizeof(prefs);
++  }
++
++  void resetAutoBaselineCollection() {
++    auto_baseline_hour_pulses = 0;
++    auto_baseline_hour_seconds = 0;
++    auto_baseline_hour_count = 0;
++  }
++
++  void addAutoBaselineSecond(uint32_t pulses) {
++    if (!baseline_auto_enabled || alarm_level != 0) return;
++
++    auto_baseline_hour_pulses += pulses;
++    auto_baseline_hour_seconds++;
++    if (auto_baseline_hour_seconds < AUTO_BASELINE_HOUR_SECONDS) return;
++
++    auto_baseline_hourly_cpm[auto_baseline_hour_count++] =
++      (float)auto_baseline_hour_pulses * 60.0f / auto_baseline_hour_seconds;
++    auto_baseline_hour_pulses = 0;
++    auto_baseline_hour_seconds = 0;
++    if (auto_baseline_hour_count == AUTO_BASELINE_HOURS) evaluateAutoBaseline();
++  }
++
++  void evaluateAutoBaseline() {
++    float samples[AUTO_BASELINE_HOURS];
++    memcpy(samples, auto_baseline_hourly_cpm, sizeof(samples));
++    for (uint8_t i = 1; i < AUTO_BASELINE_HOURS; i++) {
++      const float sample = samples[i];
++      uint8_t j = i;
++      while (j > 0 && samples[j - 1] > sample) {
++        samples[j] = samples[j - 1];
++        j--;
++      }
++      samples[j] = sample;
++    }
++
++    float total = 0.0f;
++    for (uint8_t i = AUTO_BASELINE_TRIM_HOURS; i < AUTO_BASELINE_HOURS - AUTO_BASELINE_TRIM_HOURS; i++) {
++      total += samples[i];
++    }
++    const float candidate = total / (AUTO_BASELINE_HOURS - 2 * AUTO_BASELINE_TRIM_HOURS);
++    const bool in_normal_range = candidate >= AUTO_BASELINE_MIN_CPM && candidate <= AUTO_BASELINE_MAX_CPM;
++    const bool within_existing_baseline = !baseline_has_calibration ||
++      (candidate >= baseline_cpm * (1.0f - AUTO_BASELINE_MAX_CHANGE) &&
++       candidate <= baseline_cpm * (1.0f + AUTO_BASELINE_MAX_CHANGE));
++    if (!in_normal_range || !within_existing_baseline) {
++      Serial.printf("GEIGER baseline rejected: %.1f CPM%s\n", candidate,
++                    in_normal_range ? " differs by more than 20%" : " outside 5-50 CPM");
++      resetAutoBaselineCollection();
++      return;
++    }
++
++    const float previous_baseline = baseline_cpm;
++    const uint8_t previous_source = baseline_source;
++    const bool previous_has_calibration = baseline_has_calibration;
++    baseline_cpm = candidate;
++    baseline_source = BASELINE_SOURCE_AUTO;
++    baseline_has_calibration = true;
++    updateGeigerValues();
++    if (saveGeigerBaseline()) {
++      Serial.printf("GEIGER baseline accepted: %.1f CPM\n", baseline_cpm);
++    } else {
++      baseline_cpm = previous_baseline;
++      baseline_source = previous_source;
++      baseline_has_calibration = previous_has_calibration;
++      updateGeigerValues();
++      Serial.println("GEIGER baseline rejected: unable to save");
++    }
++    resetAutoBaselineCollection();
++  }
++
++  const char* getGeigerAlertExplanation() const {
++    if (alarm_level == 0) return "Alert cleared after five quiet readings returned the sensor to NORMAL.";
++    if (alarm_level == 1) return "Sustained reading reached 2x local background. Check sensor operation and VMA, Krisinformation.se, and SR P4.";
++    if (alarm_level == 2) return "Sustained reading reached 5x background or 1.00 uSv/h. Check sensor operation and VMA, Krisinformation.se, and SR P4.";
++    return "Two short-term readings reached 10.00 uSv/h. Check sensor operation and VMA, Krisinformation.se, and SR P4.";
++  }
++
++  void logGeigerStatus() {
++#ifdef GEIGER_TEST_MODE
++    const char* test_marker = simulated_cpm > 0.0f ? " TEST_MODE" : "";
++#else
++    const char* test_marker = "";
++#endif
++    Serial.printf("GEIGER%s cps10=%.2f cpm1=%.1f cpm10=%.1f cpm60=%.1f usvh10_est=%.3f ratio=%.2f alarm=%u baseline=%.1f%s\n",
++                  test_marker, cps_10s, cpm_1m, cpm_10m, cpm_60m, usvh_10m, baseline_ratio, alarm_level, baseline_cpm,
++                  geiger_window_reset ? " window_reset=1" : "");
++    geiger_window_reset = false;
++  }
++
++#ifdef GEIGER_TEST_MODE
++  void resetGeigerForSimulationChange() {
++    pending_geiger_pulses = 0;
++    resetGeigerWindows();
++    alertIf(false, geiger_alert, LOW_PRI_ALERT, "");
++    alarm_level = 0;
++    geiger_window_reset = true;
++  }
++
++  void addSimulatedPulses(uint32_t now_ms) {
++    const uint32_t elapsed_ms = now_ms - simulated_last_ms;
++    simulated_last_ms = now_ms;
++    if (simulated_cpm <= 0.0f) return;
++
++    const float simulated_pulses = simulated_cpm * elapsed_ms / 60000.0f + simulated_pulse_remainder;
++    const uint32_t whole_pulses = (uint32_t)simulated_pulses;
++    simulated_pulse_remainder = simulated_pulses - whole_pulses;
++    pending_geiger_pulses += whole_pulses;
++  }
++#endif
++#endif
+   /* ======================================================================= */
+ };
+ 
+@@ -58,10 +855,20 @@ void setup() {
+ 
+   board.begin();
+ 
++#if defined(HELTEC_LORA_V4)
++  pinMode(GEIGER_PIN, INPUT_PULLUP);
++  attachInterrupt(digitalPinToInterrupt(GEIGER_PIN), onGeigerPulse, FALLING);
++  Serial.println("Geiger input: GPIO6, INPUT_PULLUP, FALLING");
++#endif
++
+ #ifdef DISPLAY_CLASS
+   if (display.begin()) {
+     display.startFrame();
++#if defined(HELTEC_LORA_V4)
++    display.print("Geiger sensor\nPlease wait...");
++#else
+     display.print("Please wait...");
++#endif
+     display.endFrame();
+   }
+ #endif
+@@ -103,8 +910,15 @@ void setup() {
+   command[0] = 0;
+ 
+   sensors.begin();
++#if defined(HELTEC_LORA_V4)
++  // Channels 2-8 are reserved for Geiger telemetry; external I2C starts at 9.
++  sensors.setFirstTelemetryChannel(9);
++#endif
+ 
+   the_mesh.begin(fs);
++#if defined(HELTEC_LORA_V4)
++  the_mesh.loadGeigerSettings();
++#endif
+ 
+ #ifdef DISPLAY_CLASS
+   ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
+@@ -117,6 +931,8 @@ void setup() {
+ }
+ 
+ void loop() {
++  the_mesh.serviceGeiger();
++
+   int len = strlen(command);
+   while (Serial.available() && len < sizeof(command)-1) {
+     char c = Serial.read();
+diff --git a/src/helpers/sensors/EnvironmentSensorManager.cpp b/src/helpers/sensors/EnvironmentSensorManager.cpp
+index 73842d9..5c5196b 100644
+--- a/src/helpers/sensors/EnvironmentSensorManager.cpp
++++ b/src/helpers/sensors/EnvironmentSensorManager.cpp
+@@ -659,13 +659,12 @@ bool EnvironmentSensorManager::begin() {
+ }
+ 
+ // ============================================================
+-// querySensors() — GPS stays on channel 1; each active sensor
+-// gets the next available channel in the order it was
+-// initialized.
++// querySensors() — GPS stays on channel 1; each active sensor gets the next
++// configured channel in the order it was initialized.
+ // ============================================================
+ 
+ bool EnvironmentSensorManager::querySensors(uint8_t requester_permissions, CayenneLPP& telemetry) {
+-  next_available_channel = TELEM_CHANNEL_SELF + 1;
++  next_available_channel = first_telemetry_channel;
+ 
+   if (requester_permissions & TELEM_PERM_LOCATION && gps_active) {
+     telemetry.addGPS(TELEM_CHANNEL_SELF, node_lat, node_lon, node_altitude);
+diff --git a/src/helpers/sensors/EnvironmentSensorManager.h b/src/helpers/sensors/EnvironmentSensorManager.h
+index 29147c8..49d86dc 100644
+--- a/src/helpers/sensors/EnvironmentSensorManager.h
++++ b/src/helpers/sensors/EnvironmentSensorManager.h
+@@ -17,6 +17,7 @@ protected:
+ 
+   ActiveSensor _active_sensors[MAX_ACTIVE_SENSORS];
+   int          _active_sensor_count = 0;
++  uint8_t      first_telemetry_channel = TELEM_CHANNEL_SELF + 1;
+   uint8_t      next_available_channel = TELEM_CHANNEL_SELF + 1;
+ 
+   bool     gps_detected = false;
+@@ -41,6 +42,7 @@ public:
+   #else
+   EnvironmentSensorManager(){};
+   #endif
++  void setFirstTelemetryChannel(uint8_t channel) { first_telemetry_channel = channel; }
+   bool begin() override;
+   bool querySensors(uint8_t requester_permissions, CayenneLPP& telemetry) override;
+   #if ENV_INCLUDE_GPS || defined(ENV_INCLUDE_BME680_BSEC)

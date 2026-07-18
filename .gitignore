@@ -1,0 +1,10 @@
+# Upstream firmware is fetched locally by scripts/bootstrap.sh and never versioned here.
+/vendor/MeshCore/
+
+# Local PlatformIO and editor state.
+/.pio/
+/.vscode/
+/.idea/
+*.code-workspace
+*~
+.DS_Store
