@@ -49,7 +49,7 @@ LoRa antenna before using the radio.
   at each end, a 5-50 CPM acceptance range, and a +/-20% guard after the first
   accepted calibration.
 - Persistent manual and automatic baseline configuration in SPIFFS.
-- Two-message hourly status publications and two-message alarm publications to
+- Two-message periodic status publications and two-message alarm publications to
   independently configured public hashtag channels.
 - No sensor forwarding or repeater configuration is required.
 
@@ -152,9 +152,11 @@ before sending it to the device; the brackets are not valid CLI characters.
 | `baseline auto` | Enable auto-calibration and start a new 24-hour collection. |
 | `baseline auto off` | Stop auto updates and retain the current baseline. |
 | `baseline reset` | Restore `25.0 CPM`, remove the saved calibration, and enable auto-calibration. |
-| `geiger channel` | Show the hourly status channel. |
-| `geiger channel <#name>` | Save the hourly status channel. |
+| `geiger channel` | Show the periodic status channel. |
+| `geiger channel <#name>` | Save the periodic status channel. |
 | `geiger channel off` | Disable periodic status messages. |
+| `geiger channel interval` | Show the periodic status interval. |
+| `geiger channel interval <hours>` | Save a 1-168 hour status interval. The default is 24 hours; each interval sends a two-message status pair. |
 | `geiger channel send` | Send the current status pair immediately. |
 | `geiger alert channel` | Show the alarm channel. |
 | `geiger alert channel <#name>` | Save the alarm channel. |

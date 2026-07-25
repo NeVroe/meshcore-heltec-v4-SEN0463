@@ -115,10 +115,10 @@ index c9f135f..21a317e 100644
  
    // Mesh overrides
 diff --git a/examples/simple_sensor/main.cpp b/examples/simple_sensor/main.cpp
-index cace67a..8587209 100644
+index cace67a..6466d62 100644
 --- a/examples/simple_sensor/main.cpp
 +++ b/examples/simple_sensor/main.cpp
-@@ -5,6 +5,73 @@
+@@ -5,6 +5,86 @@
    static UITask ui_task(display);
  #endif
  
@@ -142,11 +142,16 @@ index cace67a..8587209 100644
 +static constexpr float AUTO_BASELINE_MIN_CPM = 5.0f;
 +static constexpr float AUTO_BASELINE_MAX_CPM = 50.0f;
 +static constexpr float AUTO_BASELINE_MAX_CHANGE = 0.20f;
-+static constexpr uint32_t GEIGER_STATUS_INTERVAL_MS = 60UL * 60UL * 1000UL;
++static constexpr uint16_t DEFAULT_STATUS_INTERVAL_HOURS = 24;
++static constexpr uint16_t MIN_STATUS_INTERVAL_HOURS = 1;
++static constexpr uint16_t MAX_STATUS_INTERVAL_HOURS = 7 * 24;
++static constexpr uint16_t LEGACY_MIN_STATUS_INTERVAL_MINUTES = 5;
++static constexpr uint16_t LEGACY_MAX_STATUS_INTERVAL_MINUTES = 24 * 60;
 +static constexpr size_t GEIGER_CHANNEL_NAME_SIZE = 32;
 +static constexpr size_t GEIGER_STATUS_MAX_TEXT_LEN = 10 * CIPHER_BLOCK_SIZE;
 +static const char GEIGER_CHANNEL_FILE[] = "/geiger_channel";
 +static const char GEIGER_ALERT_CHANNEL_FILE[] = "/geiger_alert_channel";
++static const char GEIGER_STATUS_INTERVAL_FILE[] = "/geiger_status_interval";
 +static const char GEIGER_BASELINE_FILE[] = "/geiger_baseline";
 +static constexpr uint32_t GEIGER_BASELINE_MAGIC = 0x47424C31;  // GBL1
 +
@@ -187,12 +192,20 @@ index cace67a..8587209 100644
 +static bool isValidConfiguredCpm(float value) {
 +  return isfinite(value) && value > 0.0f && value <= MAX_CONFIGURED_CPM;
 +}
++
++static bool isValidStatusIntervalHours(uint32_t value) {
++  return value >= MIN_STATUS_INTERVAL_HOURS && value <= MAX_STATUS_INTERVAL_HOURS;
++}
++
++static bool isValidLegacyStatusIntervalMinutes(uint32_t value) {
++  return value >= LEGACY_MIN_STATUS_INTERVAL_MINUTES && value <= LEGACY_MAX_STATUS_INTERVAL_MINUTES;
++}
 +#endif
 +
  class MyMesh : public SensorMesh {
  public:
    MyMesh(mesh::MainBoard& board, mesh::Radio& radio, mesh::MillisecondClock& ms, mesh::RNG& rng, mesh::RTCClock& rtc, mesh::MeshTables& tables)
-@@ -13,6 +80,86 @@ public:
+@@ -13,6 +93,114 @@ public:
    {
    }
  
@@ -239,6 +252,7 @@ index cace67a..8587209 100644
 +  void loadGeigerSettings() {
 +    loadGeigerChannel(GEIGER_CHANNEL_FILE, geiger_channel_name, geiger_channel);
 +    loadGeigerChannel(GEIGER_ALERT_CHANNEL_FILE, geiger_alert_channel_name, geiger_alert_channel);
++    loadGeigerStatusInterval();
 +    loadGeigerBaseline();
 +  }
 +
@@ -274,12 +288,39 @@ index cace67a..8587209 100644
 +    baseline_source = prefs.source;
 +    baseline_has_calibration = baseline_source != BASELINE_SOURCE_DEFAULT;
 +  }
++
++  void loadGeigerStatusInterval() {
++    File file = SPIFFS.open(GEIGER_STATUS_INTERVAL_FILE);
++    if (!file) return;
++
++    char value[8];
++    const size_t len = file.read((uint8_t*)value, sizeof(value) - 1);
++    file.close();
++    value[len] = 0;
++    char* end;
++    const uint32_t interval = strtoul(value, &end, 10);
++    if (end != value && strcmp(end, "h") == 0 && isValidStatusIntervalHours(interval)) {
++      geiger_status_interval_hours = (uint16_t)interval;
++      return;
++    }
++
++    if (end != value && *end == 0 && isValidLegacyStatusIntervalMinutes(interval)) {
++      // Bare numbers were stored in minutes by firmware released before hourly intervals.
++      geiger_status_interval_hours = (uint16_t)((interval + 59) / 60);
++      if (!saveGeigerStatusInterval()) {
++        Serial.println("GEIGER status interval migration not saved");
++      }
++      return;
++    }
++
++    Serial.println("GEIGER status interval ignored: invalid saved value");
++  }
 +#endif
 +
  protected:
    /* ========================== custom logic here ========================== */
    Trigger low_batt, critical_batt;
-@@ -24,6 +171,11 @@ protected:
+@@ -24,6 +212,11 @@ protected:
      battery_data.recordData(getRTCClock(), batt_voltage);   // record battery
      alertIf(batt_voltage < 3.4f, critical_batt, HIGH_PRI_ALERT, "Battery is critical!");
      alertIf(batt_voltage < 3.6f, low_batt, LOW_PRI_ALERT, "Battery is low");
@@ -291,7 +332,7 @@ index cace67a..8587209 100644
    }
  
    int querySeriesData(uint32_t start_secs_ago, uint32_t end_secs_ago, MinMaxAvg dest[], int max_num) override {
-@@ -31,13 +183,658 @@ protected:
+@@ -31,13 +224,699 @@ protected:
      return 1;
    }
  
@@ -364,6 +405,26 @@ index cace67a..8587209 100644
 +      updateGeigerValues();
 +      SPIFFS.remove(GEIGER_BASELINE_FILE);
 +      strcpy(reply, "Baseline reset to 25.0 CPM; auto calibration enabled");
++      return true;
++    }
++
++    if (strcmp(command, "geiger channel interval") == 0) {
++      snprintf(reply, 160, "Geiger status interval: %u h", geiger_status_interval_hours);
++      return true;
+     }
+-    return false;  // not handled
++
++    if (memcmp(command, "geiger channel interval ", 24) == 0) {
++      char* end;
++      const uint32_t hours = strtoul(&command[24], &end, 10);
++      while (*end == ' ') end++;
++      if (end == &command[24] || *end != 0 || !isValidStatusIntervalHours(hours)) {
++        snprintf(reply, 160, "Err - interval must be %u-%u hours", MIN_STATUS_INTERVAL_HOURS, MAX_STATUS_INTERVAL_HOURS);
++      } else if (setGeigerStatusInterval((uint16_t)hours)) {
++        snprintf(reply, 160, "Geiger status interval saved: %u h", geiger_status_interval_hours);
++      } else {
++        strcpy(reply, "Err - unable to save status interval");
++      }
 +      return true;
 +    }
 +
@@ -538,6 +599,7 @@ index cace67a..8587209 100644
 +  char geiger_alert_channel_name[GEIGER_CHANNEL_NAME_SIZE] = { 0 };
 +  mesh::GroupChannel geiger_alert_channel = { };
 +  uint32_t geiger_last_status_ms = 0;
++  uint16_t geiger_status_interval_hours = DEFAULT_STATUS_INTERVAL_HOURS;
 +
 +#ifdef GEIGER_TEST_MODE
 +  float simulated_cpm = 0.0f;
@@ -588,7 +650,7 @@ index cace67a..8587209 100644
 +    quiet_condition_reads = 0;
 +    resetAutoBaselineCollection();
 +    updateGeigerValues();
-+  }
+   }
 +
 +  void updateGeigerValues() {
 +    const uint8_t ten_second_bins = available_second_bins < 10 ? available_second_bins : 10;
@@ -734,9 +796,30 @@ index cace67a..8587209 100644
 +  }
 +
 +  void sendPeriodicGeigerStatus(uint32_t now_ms) {
-+    if (!geiger_channel_name[0] || now_ms - geiger_last_status_ms < GEIGER_STATUS_INTERVAL_MS) return;
++    const uint32_t interval_ms = (uint32_t)geiger_status_interval_hours * 60UL * 60UL * 1000UL;
++    if (!geiger_channel_name[0] || now_ms - geiger_last_status_ms < interval_ms) return;
 +    geiger_last_status_ms = now_ms;
 +    sendGeigerChannelStatus();
++  }
++
++  bool setGeigerStatusInterval(uint16_t hours) {
++    const uint16_t previous_interval = geiger_status_interval_hours;
++    geiger_status_interval_hours = hours;
++    if (!saveGeigerStatusInterval()) {
++      geiger_status_interval_hours = previous_interval;
++      return false;
++    }
++
++    geiger_last_status_ms = millis();
++    return true;
++  }
++
++  bool saveGeigerStatusInterval() const {
++    File file = SPIFFS.open(GEIGER_STATUS_INTERVAL_FILE, FILE_WRITE);
++    if (!file) return false;
++    const size_t len = file.print(geiger_status_interval_hours) + file.print('h');
++    file.close();
++    return len > 1;
 +  }
 +
 +  bool sendGeigerChannelStatus(bool = false) {
@@ -786,10 +869,9 @@ index cace67a..8587209 100644
 +    const bool explanation_sent = sendGeigerGroupText(geiger_alert_channel, explanation);
 +    if (summary_sent && explanation_sent) {
 +      Serial.printf("GEIGER alert sent to %s\n", geiger_alert_channel_name);
-     }
--    return false;  // not handled
++    }
 +    return summary_sent && explanation_sent;
-   }
++  }
 +
 +  bool sendGeigerGroupText(const mesh::GroupChannel& channel, const char* text) {
 +    char message[GEIGER_STATUS_MAX_TEXT_LEN + 1];
@@ -953,7 +1035,7 @@ index cace67a..8587209 100644
    /* ======================================================================= */
  };
  
-@@ -58,10 +855,20 @@ void setup() {
+@@ -58,10 +937,20 @@ void setup() {
  
    board.begin();
  
@@ -974,7 +1056,7 @@ index cace67a..8587209 100644
      display.endFrame();
    }
  #endif
-@@ -103,8 +910,15 @@ void setup() {
+@@ -103,8 +992,15 @@ void setup() {
    command[0] = 0;
  
    sensors.begin();
@@ -990,7 +1072,7 @@ index cace67a..8587209 100644
  
  #ifdef DISPLAY_CLASS
    ui_task.begin(the_mesh.getNodePrefs(), FIRMWARE_BUILD_DATE, FIRMWARE_VERSION);
-@@ -117,6 +931,8 @@ void setup() {
+@@ -117,6 +1013,8 @@ void setup() {
  }
  
  void loop() {
